@@ -1,0 +1,7 @@
+{
+  "name": "profiles",
+  "title": "Profiles",
+  "description": "Pi profile switcher & agent restart",
+  "command": ["bin/pi-profile"],
+  "key": "3"
+}
