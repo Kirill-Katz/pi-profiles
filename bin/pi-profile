@@ -199,7 +199,11 @@ function shimCommandFor(origArgs) {
   const first = trimmed.split(/\s+/)[0];
   const base = path.basename(first);
   if (base === "pi") {
-    const rest = trimmed.slice(first.length).trim();
+    let rest = trimmed.slice(first.length).trim();
+    // Resume the profile's most recent session in this cwd unless the caller
+    // already chose a session mode. Pi creates a new session if none exists.
+    const hasSessionFlag = /(?:^|\s)(--continue|-c|--resume|-r|--session|--session-id|--no-session|--new)(?=\s|$)/.test(rest);
+    if (!hasSessionFlag) rest = rest ? `${rest} --continue` : "--continue";
     return `${shimShellQuoted()}${rest ? " " + rest : ""}`;
   }
   return trimmed;

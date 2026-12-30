@@ -40,7 +40,7 @@ The TUI lists every profile under `~/.pi/profiles/` plus the pseudo-profile
 
 - **↑ / ↓** move
 - **Enter** — activate the profile and restart every running Pi agent in the
-  current tmux session (sends Ctrl-C, waits for exit, relaunches via the shim)
+  current tmux session (sends double Ctrl-C within 500ms, waits for exit, relaunches via the shim with `--continue` so each agent resumes the most recent session in that profile/cwd; Pi creates a new session if none exists)
 - **n** — create a new profile (cloned from the currently selected one)
 - **d** — delete the highlighted custom profile (`coding-base` is protected)
 - **q / Esc / Ctrl-C** — quit
