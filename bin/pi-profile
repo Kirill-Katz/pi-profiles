@@ -1,0 +1,579 @@
+#!/usr/bin/env node
+// pi-profile — pick a Pi profile and restart the Pi agents in the current tmux session.
+//
+// Usage:
+//   pi-profile                         TUI picker
+//   pi-profile list                    list profiles
+//   pi-profile current                 print active profile
+//   pi-profile use <name> [--restart]  switch profile (optionally restart agents)
+//   pi-profile new <name> [--from <name>]  create profile from an existing one
+//   pi-profile restart [--session <s>] [--dry-run]
+//   pi-profile remove <name>           delete a profile directory
+//
+// Profiles live in ~/.pi/profiles/<name>/ and are complete Pi agent dirs
+// (settings.json, SYSTEM.md, extensions/, skills/, npm/, sessions/, ...).
+// The pseudo-profile "default" is the stock ~/.pi/agent directory.
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import readline from "node:readline";
+
+const HOME = os.homedir();
+const PI_ROOT = path.join(HOME, ".pi");
+const AGENT_DIR = path.join(PI_ROOT, "agent");
+const PROFILES_DIR = path.join(PI_ROOT, "profiles");
+const STATE_FILE = path.join(PROFILES_DIR, ".active");
+const SHIM = path.join(PI_ROOT, "bin", "pi");
+const SHARED_INSTALL_VERSION = path.join(AGENT_DIR, "install", "current-version");
+
+const CONFIG_FILES = [
+  "settings.json",
+  "SYSTEM.md",
+  "APPEND_SYSTEM.md",
+  "AGENTS.md",
+  "AGENTS.override.md",
+  "keybindings.json",
+  "mcp.json",
+  "models.json",
+  "optimized-tool-descriptions.json",
+];
+const CONFIG_DIRS = ["extensions", "skills", "prompts", "themes"];
+
+// ---------- profile state ----------
+
+function isProfileName(name) {
+  return typeof name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && name !== "default";
+}
+
+function profileDir(name) {
+  return name === "default" ? AGENT_DIR : path.join(PROFILES_DIR, name);
+}
+
+function listProfiles() {
+  fs.mkdirSync(PROFILES_DIR, { recursive: true });
+  const customs = fs
+    .readdirSync(PROFILES_DIR, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && !d.name.startsWith(".") && isProfileName(d.name))
+    .map((d) => d.name)
+    .sort((a, b) => a.localeCompare(b));
+  return ["default", ...customs];
+}
+
+function activeProfile() {
+  try {
+    const n = fs.readFileSync(STATE_FILE, "utf8").split("\n")[0].trim();
+    if (n === "default") return "default";
+    if (isProfileName(n) && fs.existsSync(path.join(PROFILES_DIR, n))) return n;
+  } catch {}
+  return "default";
+}
+
+function setActiveProfile(name) {
+  fs.mkdirSync(PROFILES_DIR, { recursive: true });
+  fs.writeFileSync(STATE_FILE, name + "\n");
+}
+
+function profileSummary(name) {
+  try {
+    const s = JSON.parse(fs.readFileSync(path.join(profileDir(name), "settings.json"), "utf8"));
+    const model = s.defaultModel ? s.defaultModel.replace(/^.*\//, "") : "";
+    const provider = s.defaultProvider || "";
+    const pkgs = Array.isArray(s.packages) ? s.packages.length : 0;
+    return [provider, model].filter(Boolean).join("/") + (pkgs ? `  ·  ${pkgs} pkgs` : "");
+  } catch {
+    return "no settings.json";
+  }
+}
+
+// ---------- profile creation ----------
+
+function rewriteLocalPackages(settings, baseDir, targetDir) {
+  if (!Array.isArray(settings.packages)) return settings;
+  settings.packages = settings.packages.map((p) => {
+    if (typeof p === "string" && (p.startsWith("./") || p.startsWith("../") || p.startsWith("/") || p.startsWith("~"))) {
+      const abs = path.resolve(baseDir, p.replace(/^~(?=\/)/, HOME));
+      const rel = path.relative(targetDir, abs);
+      return rel.startsWith("..") ? abs : rel;
+    }
+    return p;
+  });
+  return settings;
+}
+
+function createProfile(name, base = "default") {
+  if (name === "default") throw new Error('"default" is reserved for ~/.pi/agent');
+  if (!isProfileName(name)) throw new Error(`invalid profile name: ${name}`);
+  const target = path.join(PROFILES_DIR, name);
+  if (fs.existsSync(target)) throw new Error(`profile already exists: ${name}`);
+  const src = profileDir(base);
+  fs.mkdirSync(target, { recursive: true });
+  for (const f of CONFIG_FILES) {
+    const s = path.join(src, f);
+    if (fs.existsSync(s)) fs.copyFileSync(s, path.join(target, f));
+  }
+  for (const d of CONFIG_DIRS) {
+    const s = path.join(src, d);
+    if (fs.existsSync(s)) fs.cpSync(s, path.join(target, d), { recursive: true });
+  }
+  // settings: make relative local package paths absolute so they still resolve
+  const targetSettings = path.join(target, "settings.json");
+  if (fs.existsSync(targetSettings)) {
+    try {
+      const settings = rewriteLocalPackages(JSON.parse(fs.readFileSync(targetSettings, "utf8")), src, target);
+      fs.writeFileSync(targetSettings, JSON.stringify(settings, null, 2) + "\n");
+    } catch {}
+  }
+  // share credentials instead of duplicating rotating refresh tokens
+  const auth = path.join(src, "auth.json");
+  if (fs.existsSync(auth)) {
+    try {
+      fs.symlinkSync(auth, path.join(target, "auth.json"));
+    } catch {}
+  }
+  return target;
+}
+
+function removeProfile(name) {
+  if (name === "default") throw new Error('cannot remove "default"');
+  const dir = path.join(PROFILES_DIR, name);
+  if (!fs.existsSync(dir)) throw new Error(`no such profile: ${name}`);
+  fs.rmSync(dir, { recursive: true, force: true });
+  if (activeProfile() === name) setActiveProfile("default");
+}
+
+// ---------- tmux / agent restart ----------
+
+function tmux(...args) {
+  return execFileSync("tmux", args, { encoding: "utf8" }).trim();
+}
+
+function hasTmux() {
+  return Boolean(process.env.TMUX);
+}
+
+function currentSession() {
+  if (!hasTmux()) return null;
+  return tmux("display-message", "-p", "#{session_name}");
+}
+
+function processTable() {
+  const out = execFileSync("ps", ["-axo", "pid=,ppid=,comm=,args="], { encoding: "utf8" });
+  return out
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => {
+      const m = l.match(/^(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/);
+      if (!m) return null;
+      return { pid: +m[1], ppid: +m[2], comm: m[3], args: m[4] || "" };
+    })
+    .filter(Boolean);
+}
+
+function isPiProcess(p) {
+  const base = path.basename(p.comm);
+  if (base === "pi" || base === "pi-profile") return true;
+  // node running the managed launcher / cli
+  return /node/.test(base) && /(^|\/)pi(\s|$)/.test(p.args) && !/pi-profile/.test(p.args);
+}
+
+/** Pi agent processes that are direct children of a pane's shell. */
+function agentsInPane(panePid, table) {
+  return table.filter((p) => p.ppid === panePid && isPiProcess(p));
+}
+
+function shimCommandFor(origArgs) {
+  // Replace the program token with the profile-aware shim, keep the rest.
+  const trimmed = (origArgs || "").trim();
+  if (!trimmed) return shimShellQuoted();
+  const first = trimmed.split(/\s+/)[0];
+  const base = path.basename(first);
+  if (base === "pi") {
+    const rest = trimmed.slice(first.length).trim();
+    return `${shimShellQuoted()}${rest ? " " + rest : ""}`;
+  }
+  return trimmed;
+}
+
+function shimShellQuoted() {
+  return `'${SHIM.replace(/'/g, `'\\''`)}'`;
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+async function restartAgentsInSession(opts = {}) {
+  const session = opts.session || currentSession();
+  const dryRun = Boolean(opts.dryRun);
+  if (!session) {
+    return { session: null, restarted: [], skipped: [], note: "not inside a tmux session" };
+  }
+  const excludePane = opts.excludePane || process.env.TMUX_PANE || null;
+  const panes = tmux("list-panes", "-s", "-t", session, "-F", "#{pane_id}\t#{pane_pid}\t#{pane_current_command}")
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => {
+      const [id, pid, cmd] = l.split("\t");
+      return { id, pid: +pid, cmd };
+    });
+
+  const table = processTable();
+  const targets = [];
+  for (const pane of panes) {
+    if (pane.id === excludePane) continue;
+    for (const agent of agentsInPane(pane.pid, table)) {
+      targets.push({ pane: pane.id, agent });
+    }
+  }
+
+  const restarted = [];
+  const skipped = [];
+  if (dryRun) {
+    for (const t of targets) {
+      restarted.push({ pane: t.pane, pid: t.agent.pid, command: shimCommandFor(t.agent.args), dryRun: true });
+    }
+    return { session, restarted, skipped, note: "dry run" };
+  }
+
+  for (const t of targets) {
+    const command = shimCommandFor(t.agent.args);
+    const oldPid = t.agent.pid;
+    try {
+      tmux("send-keys", "-t", t.pane, "C-c");
+      let gone = false;
+      for (let i = 0; i < 40; i++) {
+        await sleep(250);
+        if (!processAlive(oldPid)) {
+          gone = true;
+          break;
+        }
+      }
+      if (!gone) {
+        tmux("send-keys", "-t", t.pane, "C-c");
+        for (let i = 0; i < 20; i++) {
+          await sleep(250);
+          if (!processAlive(oldPid)) {
+            gone = true;
+            break;
+          }
+        }
+      }
+      if (!gone) {
+        skipped.push({ pane: t.pane, pid: oldPid, reason: "agent did not exit after Ctrl-C" });
+        continue;
+      }
+      tmux("send-keys", "-t", t.pane, "-l", command);
+      tmux("send-keys", "-t", t.pane, "Enter");
+      let newPid = null;
+      for (let i = 0; i < 40; i++) {
+        await sleep(250);
+        const fresh = agentsInPane(
+          panes.find((p) => p.id === t.pane)?.pid,
+          processTable(),
+        );
+        if (fresh.length && fresh.every((f) => f.pid !== oldPid)) {
+          newPid = fresh[fresh.length - 1].pid;
+          break;
+        }
+      }
+      restarted.push({ pane: t.pane, oldPid, newPid, command, ok: Boolean(newPid) });
+    } catch (e) {
+      skipped.push({ pane: t.pane, pid: oldPid, reason: String(e.message || e) });
+    }
+  }
+  return { session, restarted, skipped };
+}
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---------- CLI ----------
+
+function parseArgs(argv) {
+  const args = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--dry-run") flags.dryRun = true;
+    else if (a === "--restart") flags.restart = true;
+    else if (a === "--session") flags.session = argv[++i];
+    else if (a === "--from") flags.from = argv[++i];
+    else if (a === "--help" || a === "-h") flags.help = true;
+    else args.push(a);
+  }
+  return { args, flags };
+}
+
+function printHelp() {
+  console.log(`pi-profile — Pi profile switcher
+
+Usage:
+  pi-profile                              open the picker
+  pi-profile list                         list profiles
+  pi-profile current                      show active profile
+  pi-profile use <name> [--restart] [--session <s>]
+  pi-profile new <name> [--from <name>]
+  pi-profile remove <name>
+  pi-profile restart [--session <s>] [--dry-run]
+
+Profiles live in ~/.pi/profiles/<name>/ ("default" = ~/.pi/agent).
+Run pi-profile inside a tmux session to restart its running Pi agents on switch.`);
+}
+
+async function mainCli() {
+  const { args, flags } = parseArgs(process.argv.slice(2));
+  const cmd = args[0];
+  if (flags.help) return printHelp();
+
+  if (cmd === "list") {
+    const active = activeProfile();
+    for (const p of listProfiles()) {
+      console.log(`${p === active ? "*" : " "} ${p.padEnd(16)} ${profileSummary(p)}`);
+    }
+    return;
+  }
+  if (cmd === "current") {
+    const a = activeProfile();
+    console.log(`${a}  (${profileDir(a)})`);
+    return;
+  }
+  if (cmd === "new") {
+    const name = args[1];
+    if (!name) throw new Error("missing profile name");
+    const dir = createProfile(name, flags.from || activeProfile());
+    console.log(`created ${name} at ${dir}`);
+    return;
+  }
+  if (cmd === "remove") {
+    const name = args[1];
+    if (!name) throw new Error("missing profile name");
+    removeProfile(name);
+    console.log(`removed ${name}`);
+    return;
+  }
+  if (cmd === "use") {
+    const name = args[1];
+    if (!name) throw new Error("missing profile name");
+    if (name !== "default" && !isProfileName(name)) throw new Error(`invalid profile name: ${name}`);
+    if (name !== "default" && !fs.existsSync(path.join(PROFILES_DIR, name)))
+      throw new Error(`no such profile: ${name}`);
+    setActiveProfile(name);
+    console.log(`active profile: ${name}`);
+    if (flags.restart) {
+      const res = await restartAgentsInSession({ session: flags.session, dryRun: flags.dryRun });
+      reportRestart(res);
+    }
+    return;
+  }
+  if (cmd === "restart") {
+    const res = await restartAgentsInSession({ session: flags.session, dryRun: flags.dryRun });
+    reportRestart(res);
+    return;
+  }
+  throw new Error(`unknown command: ${cmd}`);
+}
+
+function reportRestart(res) {
+  if (!res.session) {
+    console.log("not inside tmux — profile applies to newly started pi processes");
+    return;
+  }
+  if (res.note === "dry run") {
+    console.log(`[dry-run] session ${res.session}: ${res.restarted.length} agent(s)`);
+    for (const r of res.restarted) console.log(`  ${r.pane}  pid ${r.pid}  ${r.command}`);
+  } else {
+    console.log(`session ${res.session}: restarted ${res.restarted.filter((r) => r.ok).length}/${res.restarted.length} agent(s)`);
+    for (const r of res.restarted) {
+      console.log(`  ${r.pane}  ${r.ok ? "ok" : "startup not confirmed"}  ${r.command}`);
+    }
+  }
+  for (const s of res.skipped) console.log(`  skipped ${s.pane}: ${s.reason}`);
+}
+
+// ---------- TUI ----------
+
+const KEY = {
+  up: ["\x1b[A", "k"],
+  down: ["\x1b[B", "j"],
+  enter: ["\r", "\n"],
+  quit: ["q", "\x03", "\x1b"],
+  create: ["n"],
+  remove: ["d"],
+};
+
+async function mainTui() {
+  const out = process.stdout;
+  const inp = process.stdin;
+  const C = {
+    reset: "\x1b[0m",
+    dim: "\x1b[2m",
+    bold: "\x1b[1m",
+    reverse: "\x1b[7m",
+    green: "\x1b[32m",
+    yellow: "\x1b[33m",
+    red: "\x1b[31m",
+    cyan: "\x1b[36m",
+  };
+
+  let cursor = 0;
+  let inputMode = null; // null | 'new'
+  let inputText = "";
+  let status = "";
+  let statusColor = C.dim;
+
+  readline.emitKeypressEvents(inp);
+  if (inp.isTTY) inp.setRawMode(true);
+  inp.resume();
+
+  const enterAlt = () => out.write("\x1b[?1049h\x1b[?25l");
+  const leaveAlt = () => out.write("\x1b[?1049l\x1b[?25h");
+  const clear = () => out.write("\x1b[2J\x1b[H");
+
+  function draw() {
+    const profiles = listProfiles();
+    const active = activeProfile();
+    if (cursor >= profiles.length) cursor = profiles.length - 1;
+    clear();
+    out.write(`${C.bold}${C.cyan}Pi profiles${C.reset}  ${C.dim}~/.pi/profiles${C.reset}\n\n`);
+    profiles.forEach((p, i) => {
+      const isCur = i === cursor;
+      const mark = p === active ? `${C.green}●${C.reset}` : " ";
+      const label = isCur ? `${C.reverse}${C.bold} ❯ ${p.padEnd(18)}${C.reset}` : `   ${p.padEnd(18)}`;
+      out.write(`${mark} ${label} ${C.dim}${profileSummary(p)}${C.reset}\n`);
+    });
+    out.write("\n");
+    if (inputMode === "new") {
+      out.write(`${C.yellow}New profile name (empty = cancel): ${C.reset}${inputText}█\n`);
+    } else if (status) {
+      out.write(`${statusColor}${status}${C.reset}\n`);
+    } else {
+      out.write(`${C.dim}↑↓ move · Enter select + restart agents · n new · d delete · q quit${C.reset}\n`);
+    }
+  }
+
+  let done;
+  const finished = new Promise((r) => (done = r));
+
+  async function select(name) {
+    setActiveProfile(name);
+    status = `${C.green}Active: ${name}${C.reset} — restarting agents…`;
+    draw();
+    const res = await restartAgentsInSession({});
+    if (!res.session) {
+      status = `${C.green}Active: ${name}${C.reset} ${C.dim}(not in tmux; applies to new pi launches)${C.reset}`;
+      draw();
+      await sleep(900);
+      return done();
+    }
+    const ok = res.restarted.filter((r) => r.ok || r.dryRun).length;
+    status = `${C.green}Active: ${name}${C.reset} — restarted ${ok}/${res.restarted.length} agent(s) in ${res.session}`;
+    if (res.skipped.length) status += `  ${C.yellow}(${res.skipped.length} skipped)${C.reset}`;
+    statusColor = C.reset;
+    draw();
+    await sleep(1100);
+    return done();
+  }
+
+  inp.on("keypress", (str, key) => {
+    if (!key) return;
+    if (inputMode === "new") {
+      if (key.name === "return" || key.name === "enter") {
+        const name = inputText.trim();
+        inputMode = null;
+        inputText = "";
+        if (name) {
+          try {
+            createProfile(name, activeProfile());
+            status = `${C.green}Created profile: ${name}${C.reset} ${C.dim}(cloned from ${activeProfile()})${C.reset}`;
+            const profiles = listProfiles();
+            cursor = profiles.indexOf(name);
+          } catch (e) {
+            status = `${C.red}${e.message}${C.reset}`;
+          }
+        }
+        draw();
+      } else if (key.name === "escape" || (key.ctrl && key.name === "c")) {
+        inputMode = null;
+        inputText = "";
+        draw();
+      } else if (key.name === "backspace") {
+        inputText = inputText.slice(0, -1);
+        draw();
+      } else if (str && str.length === 1 && !key.ctrl && !key.meta) {
+        inputText += str;
+        draw();
+      }
+      return;
+    }
+
+    const profiles = listProfiles();
+    if (KEY.up.includes(str) || key.name === "up") {
+      cursor = (cursor - 1 + profiles.length) % profiles.length;
+      status = "";
+      draw();
+    } else if (KEY.down.includes(str) || key.name === "down") {
+      cursor = (cursor + 1) % profiles.length;
+      status = "";
+      draw();
+    } else if (KEY.enter.includes(str) || key.name === "return" || key.name === "enter") {
+      select(profiles[cursor]);
+    } else if (str === "n") {
+      inputMode = "new";
+      inputText = "";
+      draw();
+    } else if (str === "d") {
+      const name = profiles[cursor];
+      if (name === "default") {
+        status = `${C.red}cannot delete default${C.reset}`;
+      } else {
+        try {
+          removeProfile(name);
+          cursor = Math.min(cursor, listProfiles().length - 1);
+          status = `${C.yellow}Removed profile: ${name}${C.reset}`;
+        } catch (e) {
+          status = `${C.red}${e.message}${C.reset}`;
+        }
+      }
+      draw();
+    } else if (KEY.quit.includes(str) || key.name === "q" || (key.ctrl && key.name === "c")) {
+      done();
+    }
+  });
+
+  enterAlt();
+  draw();
+  process.on("exit", leaveAlt);
+  try {
+    await finished;
+  } finally {
+    leaveAlt();
+    if (inp.isTTY) inp.setRawMode(false);
+    inp.pause();
+  }
+}
+
+// ---------- entry ----------
+
+const isTty = process.stdin.isTTY && process.stdout.isTTY;
+const rawArgs = process.argv.slice(2);
+
+if (rawArgs.length === 0 && isTty) {
+  mainTui().catch((e) => {
+    console.error(e.message || e);
+    process.exit(1);
+  });
+} else {
+  mainCli().catch((e) => {
+    console.error(`pi-profile: ${e.message || e}`);
+    process.exit(1);
+  });
+}
