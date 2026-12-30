@@ -1,0 +1,44 @@
+#!/bin/sh
+# Extend the existing managed launcher in place without replacing its version logic.
+set -eu
+
+launcher="$HOME/.pi/agent/bin/pi"
+helper="$HOME/.pi/bin/pi-active-profile.sh"
+hook='  . "$HOME/.pi/bin/pi-active-profile.sh"'
+
+if [ ! -r "$helper" ]; then
+  printf 'Install the profile helper at %s first.\n' "$helper" >&2
+  exit 1
+fi
+if [ -L "$launcher" ] || [ ! -f "$launcher" ] || [ ! -x "$launcher" ]; then
+  printf 'No supported managed Pi launcher at %s; use ~/.pi/bin/pi instead.\n' "$launcher" >&2
+  exit 1
+fi
+if grep -Fqx "$hook" "$launcher"; then
+  printf 'Managed Pi profile hook is already installed.\n'
+  exit 0
+fi
+
+staged=$(mktemp "$launcher.XXXXXX")
+trap 'rm -f "$staged"' EXIT
+trap 'exit 1' HUP INT TERM
+cp -p "$launcher" "$staged"
+# Require the expected managed-install markers exactly once. If Pi changes
+# its launcher format, leave it untouched rather than guessing where to patch.
+if ! awk '
+  $0 == "export PI_MANAGED_INSTALL_ROOT" { exports++ }
+  $0 == "exec \"$pi_release_bin\" \"$@\"" {
+    launches++
+    print "# Honor the saved profile even when PATH bypasses the shim."
+    print "if [ -r \"$HOME/.pi/bin/pi-active-profile.sh\" ]; then"
+    print "  . \"$HOME/.pi/bin/pi-active-profile.sh\""
+    print "fi"
+  }
+  { print }
+  END { if (NR == 0 || exports != 1 || launches != 1) exit 1 }
+' "$launcher" > "$staged" || ! sh -n "$staged"; then
+  printf 'Managed Pi launcher format is unrecognized; left it unchanged. Use ~/.pi/bin/pi instead.\n' >&2
+  exit 1
+fi
+mv -f "$staged" "$launcher"
+printf 'Installed the managed Pi profile hook.\n'

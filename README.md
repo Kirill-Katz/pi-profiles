@@ -12,20 +12,30 @@ just adds an ergonomic picker and a profile-aware launcher.
 
 | File | Purpose |
 |---|---|
-| `bin/pi` | Profile-aware launcher shim. Reads `~/.pi/profiles/.active` and exports `PI_CODING_AGENT_DIR` before `exec`ing the managed Pi launcher (`~/.pi/agent/bin/pi`). Falls back to the default `~/.pi/agent` config. |
+| `bin/pi` | Profile-aware shim that delegates to the managed Pi launcher (`~/.pi/agent/bin/pi`). |
+| `bin/pi-active-profile.sh` | Shared profile resolver. Reads `~/.pi/profiles/.active` on launch, falling back to the base config. |
+| `bin/install-managed-hook` | Adds the resolver to the supported managed launcher so direct calls and existing shells that bypass the shim also honor the selection. |
 | `bin/pi-profile` | TUI profile picker + small CLI. Also installable/symlinked as `pi-profiles`. |
 
 ## Installation
 
 ```sh
 mkdir -p ~/.pi/profiles ~/.pi/bin
-cp bin/pi bin/pi-profile ~/.pi/bin/
+cp bin/pi bin/pi-profile bin/pi-active-profile.sh ~/.pi/bin/
 chmod +x ~/.pi/bin/pi ~/.pi/bin/pi-profile
 ln -sf ~/.pi/bin/pi-profile ~/.pi/bin/pi-profiles
+sh bin/install-managed-hook
 
-# make the shim win over the stock launcher for new shells
+# Make the shim win over the stock launcher for new shells (add once).
 echo 'export PATH="$HOME/.pi/bin:$PATH"' >> ~/.zshrc
 ```
+
+Install the managed hook to cover existing shells (including long-lived tmux
+panes) and anything that invokes `~/.pi/agent/bin/pi` directly. If you reinstall
+Pi and it replaces the launcher, rerun `sh bin/install-managed-hook`; the shim
+continues to work independently. Explicit `PI_CODING_AGENT_DIR` and
+`--agent-dir` overrides still take precedence. Already-running Pi processes
+must be relaunched to use a different profile.
 
 ## Usage
 
