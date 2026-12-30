@@ -220,6 +220,7 @@ async function restartAgentsInSession(opts = {}) {
     return { session: null, restarted: [], skipped: [], note: "not inside a tmux session" };
   }
   const excludePane = opts.excludePane || process.env.TMUX_PANE || null;
+  const onProgress = typeof opts.onProgress === "function" ? opts.onProgress : null;
   const panes = tmux("list-panes", "-s", "-t", session, "-F", "#{pane_id}\t#{pane_pid}\t#{pane_current_command}")
     .split("\n")
     .filter(Boolean)
@@ -246,38 +247,53 @@ async function restartAgentsInSession(opts = {}) {
     return { session, restarted, skipped, note: "dry run" };
   }
 
+  const waitGone = async (pid, timeoutMs) => {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      if (!processAlive(pid)) return true;
+      await sleep(50);
+    }
+    return !processAlive(pid);
+  };
+  const report = (info) => {
+    if (!onProgress) return;
+    try {
+      onProgress({ ...info, done: restarted.length + skipped.length, total: targets.length });
+    } catch {}
+  };
+  const quitAgent = async (pane, pid) => {
+    // Pi exits on two Ctrl-C presses within 500ms (handleCtrlC compares against lastSigintTime).
+    // Send the pair quickly instead of waiting 10s between presses.
+    const doubleCtrlC = async () => {
+      tmux("send-keys", "-t", pane, "C-c");
+      await sleep(120);
+      tmux("send-keys", "-t", pane, "C-c");
+    };
+    await doubleCtrlC();
+    if (await waitGone(pid, 1200)) return true;
+    await doubleCtrlC();
+    if (await waitGone(pid, 1200)) return true;
+    // Fallback: Ctrl-D exits when the editor is empty.
+    tmux("send-keys", "-t", pane, "C-d");
+    return waitGone(pid, 1200);
+  };
+
   for (const t of targets) {
     const command = shimCommandFor(t.agent.args);
     const oldPid = t.agent.pid;
     try {
-      tmux("send-keys", "-t", t.pane, "C-c");
-      let gone = false;
-      for (let i = 0; i < 40; i++) {
-        await sleep(250);
-        if (!processAlive(oldPid)) {
-          gone = true;
-          break;
-        }
-      }
-      if (!gone) {
-        tmux("send-keys", "-t", t.pane, "C-c");
-        for (let i = 0; i < 20; i++) {
-          await sleep(250);
-          if (!processAlive(oldPid)) {
-            gone = true;
-            break;
-          }
-        }
-      }
+      const gone = await quitAgent(t.pane, oldPid);
       if (!gone) {
         skipped.push({ pane: t.pane, pid: oldPid, reason: "agent did not exit after Ctrl-C" });
+        report({ pane: t.pane, pid: oldPid, ok: false, skipped: true });
         continue;
       }
+      await sleep(80);
       tmux("send-keys", "-t", t.pane, "-l", command);
       tmux("send-keys", "-t", t.pane, "Enter");
       let newPid = null;
       for (let i = 0; i < 40; i++) {
-        await sleep(250);
+        await sleep(150);
         const fresh = agentsInPane(
           panes.find((p) => p.id === t.pane)?.pid,
           processTable(),
@@ -288,8 +304,10 @@ async function restartAgentsInSession(opts = {}) {
         }
       }
       restarted.push({ pane: t.pane, oldPid, newPid, command, ok: Boolean(newPid) });
+      report({ pane: t.pane, pid: oldPid, newPid, ok: Boolean(newPid) });
     } catch (e) {
       skipped.push({ pane: t.pane, pid: oldPid, reason: String(e.message || e) });
+      report({ pane: t.pane, pid: oldPid, ok: false, skipped: true });
     }
   }
   return { session, restarted, skipped };
@@ -472,13 +490,22 @@ async function mainTui() {
   let done;
   const finished = new Promise((r) => (done = r));
 
+  let finalLine = "";
   async function select(name) {
     setActiveProfile(name);
+    statusColor = C.reset;
     status = `${C.green}Active: ${name}${C.reset} — restarting agents…`;
     draw();
-    const res = await restartAgentsInSession({});
+    const res = await restartAgentsInSession({
+      onProgress: (p) => {
+        const detail = p.skipped ? "skipped" : p.ok ? "ok" : "…";
+        status = `${C.green}Active: ${name}${C.reset} — restarting agents… ${p.done}/${p.total} (${p.pane} ${detail})`;
+        draw();
+      },
+    });
     if (!res.session) {
       status = `${C.green}Active: ${name}${C.reset} ${C.dim}(not in tmux; applies to new pi launches)${C.reset}`;
+      finalLine = `Active: ${name} (not in tmux; applies to new pi launches)`;
       draw();
       await sleep(900);
       return done();
@@ -486,9 +513,12 @@ async function mainTui() {
     const ok = res.restarted.filter((r) => r.ok || r.dryRun).length;
     status = `${C.green}Active: ${name}${C.reset} — restarted ${ok}/${res.restarted.length} agent(s) in ${res.session}`;
     if (res.skipped.length) status += `  ${C.yellow}(${res.skipped.length} skipped)${C.reset}`;
+    finalLine =
+      `Active: ${name} — restarted ${ok}/${res.restarted.length} agent(s) in ${res.session}` +
+      (res.skipped.length ? ` (${res.skipped.length} skipped)` : "");
     statusColor = C.reset;
     draw();
-    await sleep(1100);
+    await sleep(900);
     return done();
   }
 
@@ -568,6 +598,7 @@ async function mainTui() {
     if (inp.isTTY) inp.setRawMode(false);
     inp.pause();
   }
+  if (finalLine) out.write(finalLine + "\n");
 }
 
 // ---------- entry ----------
