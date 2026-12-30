@@ -36,13 +36,13 @@ pi-profiles
 ```
 
 The TUI lists every profile under `~/.pi/profiles/` plus the pseudo-profile
-`default` (your stock `~/.pi/agent` directory):
+`coding-base` (your stock `~/.pi/agent` directory):
 
 - **↑ / ↓** move
 - **Enter** — activate the profile and restart every running Pi agent in the
   current tmux session (sends Ctrl-C, waits for exit, relaunches via the shim)
 - **n** — create a new profile (cloned from the currently selected one)
-- **d** — delete the highlighted custom profile (`default` is protected)
+- **d** — delete the highlighted custom profile (`coding-base` is protected)
 - **q / Esc / Ctrl-C** — quit
 
 Optional CLI (never required):
@@ -60,7 +60,7 @@ pi-profile remove <name>
 
 ```
 ~/.pi/profiles/
-├── .active                 # name of the active profile (absent = default)
+├── .active                 # name of the active profile (absent = coding-base)
 ├── exp-a/                  # a full Pi agent dir:
 │   ├── settings.json
 │   ├── SYSTEM.md

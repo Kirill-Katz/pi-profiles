@@ -12,7 +12,7 @@
 //
 // Profiles live in ~/.pi/profiles/<name>/ and are complete Pi agent dirs
 // (settings.json, SYSTEM.md, extensions/, skills/, npm/, sessions/, ...).
-// The pseudo-profile "default" is the stock ~/.pi/agent directory.
+// The pseudo-profile "coding-base" (alias: "default") is the stock ~/.pi/agent directory.
 
 import fs from "node:fs";
 import os from "node:os";
@@ -25,6 +25,7 @@ const PI_ROOT = path.join(HOME, ".pi");
 const AGENT_DIR = path.join(PI_ROOT, "agent");
 const PROFILES_DIR = path.join(PI_ROOT, "profiles");
 const STATE_FILE = path.join(PROFILES_DIR, ".active");
+const DEFAULT_NAME = "coding-base";
 const SHIM = path.join(PI_ROOT, "bin", "pi");
 const SHARED_INSTALL_VERSION = path.join(AGENT_DIR, "install", "current-version");
 
@@ -44,11 +45,17 @@ const CONFIG_DIRS = ["extensions", "skills", "prompts", "themes"];
 // ---------- profile state ----------
 
 function isProfileName(name) {
-  return typeof name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && name !== "default";
+  return (
+    typeof name === "string" &&
+    /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) &&
+    name !== "default" &&
+    name !== DEFAULT_NAME
+  );
 }
 
 function profileDir(name) {
-  return name === "default" ? AGENT_DIR : path.join(PROFILES_DIR, name);
+  if (name === DEFAULT_NAME || name === "default") return AGENT_DIR;
+  return path.join(PROFILES_DIR, name);
 }
 
 function listProfiles() {
@@ -58,21 +65,22 @@ function listProfiles() {
     .filter((d) => d.isDirectory() && !d.name.startsWith(".") && isProfileName(d.name))
     .map((d) => d.name)
     .sort((a, b) => a.localeCompare(b));
-  return ["default", ...customs];
+  return [DEFAULT_NAME, ...customs];
 }
 
 function activeProfile() {
   try {
     const n = fs.readFileSync(STATE_FILE, "utf8").split("\n")[0].trim();
-    if (n === "default") return "default";
+    if (n === DEFAULT_NAME || n === "default") return DEFAULT_NAME;
     if (isProfileName(n) && fs.existsSync(path.join(PROFILES_DIR, n))) return n;
   } catch {}
-  return "default";
+  return DEFAULT_NAME;
 }
 
 function setActiveProfile(name) {
   fs.mkdirSync(PROFILES_DIR, { recursive: true });
-  fs.writeFileSync(STATE_FILE, name + "\n");
+  const normalized = name === "default" ? DEFAULT_NAME : name;
+  fs.writeFileSync(STATE_FILE, normalized + "\n");
 }
 
 function profileSummary(name) {
@@ -102,8 +110,8 @@ function rewriteLocalPackages(settings, baseDir, targetDir) {
   return settings;
 }
 
-function createProfile(name, base = "default") {
-  if (name === "default") throw new Error('"default" is reserved for ~/.pi/agent');
+function createProfile(name, base = DEFAULT_NAME) {
+  if (name === "default" || name === DEFAULT_NAME) throw new Error(`"${name}" is reserved for ~/.pi/agent`);
   if (!isProfileName(name)) throw new Error(`invalid profile name: ${name}`);
   const target = path.join(PROFILES_DIR, name);
   if (fs.existsSync(target)) throw new Error(`profile already exists: ${name}`);
@@ -136,11 +144,11 @@ function createProfile(name, base = "default") {
 }
 
 function removeProfile(name) {
-  if (name === "default") throw new Error('cannot remove "default"');
+  if (name === "default" || name === DEFAULT_NAME) throw new Error("cannot remove the base profile");
   const dir = path.join(PROFILES_DIR, name);
   if (!fs.existsSync(dir)) throw new Error(`no such profile: ${name}`);
   fs.rmSync(dir, { recursive: true, force: true });
-  if (activeProfile() === name) setActiveProfile("default");
+  if (activeProfile() === name) setActiveProfile(DEFAULT_NAME);
 }
 
 // ---------- tmux / agent restart ----------
@@ -325,7 +333,7 @@ Usage:
   pi-profile remove <name>
   pi-profile restart [--session <s>] [--dry-run]
 
-Profiles live in ~/.pi/profiles/<name>/ ("default" = ~/.pi/agent).
+Profiles live in ~/.pi/profiles/<name>/ ("coding-base" = ~/.pi/agent).
 Run pi-profile inside a tmux session to restart its running Pi agents on switch.`);
 }
 
@@ -363,8 +371,9 @@ async function mainCli() {
   if (cmd === "use") {
     const name = args[1];
     if (!name) throw new Error("missing profile name");
-    if (name !== "default" && !isProfileName(name)) throw new Error(`invalid profile name: ${name}`);
-    if (name !== "default" && !fs.existsSync(path.join(PROFILES_DIR, name)))
+    const isBase = name === DEFAULT_NAME || name === "default";
+    if (!isBase && !isProfileName(name)) throw new Error(`invalid profile name: ${name}`);
+    if (!isBase && !fs.existsSync(path.join(PROFILES_DIR, name)))
       throw new Error(`no such profile: ${name}`);
     setActiveProfile(name);
     console.log(`active profile: ${name}`);
@@ -532,8 +541,8 @@ async function mainTui() {
       draw();
     } else if (str === "d") {
       const name = profiles[cursor];
-      if (name === "default") {
-        status = `${C.red}cannot delete default${C.reset}`;
+      if (name === DEFAULT_NAME) {
+        status = `${C.red}cannot delete ${DEFAULT_NAME}${C.reset}`;
       } else {
         try {
           removeProfile(name);
